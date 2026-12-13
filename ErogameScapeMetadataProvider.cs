@@ -74,8 +74,19 @@ namespace ErogameScapeMetadata
             var results = Task.Run(() => _apiClient.SearchGamesAsync(gameName, ct))
                 .GetAwaiter().GetResult();
 
+            // 完全一致を優先し、なければ記号・空白・全角半角の表記揺れを無視して一致するものを採用
             var exactMatch = results.FirstOrDefault(
                 r => r.GameName == gameName);
+
+            if (exactMatch == null)
+            {
+                var loose = ErogameScapeApiClient.NormalizeTitleLoose(gameName);
+                if (loose.Length > 0)
+                {
+                    exactMatch = results.FirstOrDefault(
+                        r => ErogameScapeApiClient.NormalizeTitleLoose(r.GameName) == loose);
+                }
+            }
 
             if (exactMatch != null)
             {

@@ -1,6 +1,6 @@
 # playnite-with-erogamescape
 
-[批評空間（ErogameScape）](https://erogamescape.dyndns.org/)からゲームのメタデータを取得する [Playnite](https://playnite.link/) 用プラグインです。
+[批評空間（ErogameScape）](https://erogamescape.org/)からゲームのメタデータを取得する [Playnite](https://playnite.link/) 用プラグインです。
 
 ## 機能
 

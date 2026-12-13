@@ -1,5 +1,14 @@
 AddonId: ErogameScapeMetadata_b8e3f2a1-5c4d-4e6f-9a1b-2d3e4f5a6b7c
 Packages:
+  - Version: 1.0.3
+    RequiredApiVersion: 6.11.0
+    ReleaseDate: 2026-12-13
+    PackageUrl: https://github.com/minuspiral/playnite-with-erogamescape/releases/download/v1.0.3/ErogameScapeMetadata.pext
+    Changelog:
+      - Fixed search and metadata download failing after ErogameScape moved to erogamescape.org behind Cloudflare
+      - Removed the retired erogamescape.dyndns.org domain and the browser User-Agent from ErogameScape requests
+      - Improved title search and matching for names containing symbols such as "-" or "!" (half/full-width and spacing differences are now ignored)
+      - Fixed Getchu description lookup after a change in Getchu's page layout
   - Version: 1.0.2
     RequiredApiVersion: 6.11.0
     ReleaseDate: 2026-07-21

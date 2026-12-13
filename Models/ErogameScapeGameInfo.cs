@@ -6,7 +6,7 @@ namespace ErogameScapeMetadata.Models
     public class ErogameScapeGameInfo
     {
         private const string ErogameScapeGameUrlTemplate =
-            "https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/game.php?game={0}";
+            "https://erogamescape.org/~ap2/ero/toukei_kaiseki/game.php?game={0}";
 
         private const string DmmCoverUrlTemplate =
             "https://pics.dmm.co.jp/digital/pcgame/{0}/{0}pl.jpg";

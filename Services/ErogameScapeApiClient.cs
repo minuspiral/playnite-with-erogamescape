@@ -14,13 +14,19 @@ namespace ErogameScapeMetadata.Services
 {
     public class ErogameScapeApiClient
     {
+        // DLsite/Getchu/VNDB/画像取得用（ブラウザUAを付与）
         private static readonly HttpClient HttpClient;
+        // ErogameScape専用。Cloudflare移行後、ブラウザを装ったUser-Agentでのアクセスは
+        // JSチャレンジ(403)の対象になるため、User-Agentヘッダーを付けずに送信する。
+        private static readonly HttpClient ErogameScapeHttpClient;
         private static DateTime _lastRequestTime = DateTime.MinValue;
         private static readonly object _rateLimitLock = new object();
         private const int RateLimitMs = 2500;
 
+        // 旧 erogamescape.dyndns.org は廃止（301リダイレクトのみ）。POSTはリダイレクトで
+        // 本文が失われるため、必ず新ドメインを直接指定する。
         private const string SqlEndpoint =
-            "https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/sql_for_erogamer_form.php";
+            "https://erogamescape.org/~ap2/ero/toukei_kaiseki/sql_for_erogamer_form.php";
 
         private const string VndbApiEndpoint = "https://api.vndb.org/kana/vn";
 
@@ -34,6 +40,9 @@ namespace ErogameScapeMetadata.Services
             HttpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
             HttpClient.Timeout = TimeSpan.FromSeconds(15);
+
+            ErogameScapeHttpClient = new HttpClient();
+            ErogameScapeHttpClient.Timeout = TimeSpan.FromSeconds(15);
         }
 
         public ErogameScapeApiClient(ILogger logger)
@@ -44,16 +53,32 @@ namespace ErogameScapeMetadata.Services
         public async Task<List<ErogameScapeGameInfo>> SearchGamesAsync(
             string keyword, CancellationToken ct = default)
         {
-            // LIKEワイルドカードのエスケープ。'はhexエンコードでバイト0x27として復元されるためエスケープ不要。
-            var escapedKeyword = keyword
-                .Replace("!", "!!")
-                .Replace("%", "!%")
-                .Replace("_", "!_");
-            var keywordLiteral = BuildSqlJapaneseLiteral(escapedKeyword);
+            // 記号・空白（-, !, ～, ☆ 等）は半角/全角や字形の表記揺れが大きく、そのまま部分一致させると
+            // ヒットしない。キーワードを英数字・かな漢字のトークンに分割し、トークン間を % で繋いで照合する。
+            // 英数字の全角/半角と大文字/小文字の違いは translate + ILIKE で吸収する。
+            var tokens = TokenizeForSearch(keyword);
+            string where;
+            if (tokens.Count > 0)
+            {
+                var pattern = "'%' || " + string.Join(" || '%' || ", tokens.Select(BuildSqlJapaneseLiteral)) + " || '%'";
+                where = $"translate(g.gamename, {BuildSqlJapaneseLiteral(FullWidthAlnum)}, '{HalfWidthAlnum}') " +
+                        $"ILIKE {pattern}";
+            }
+            else
+            {
+                // 記号のみのキーワードはそのまま部分一致させる。
+                // LIKEワイルドカードのエスケープ。'はhexエンコードでバイト0x27として復元されるためエスケープ不要。
+                var escapedKeyword = (keyword ?? string.Empty)
+                    .Replace("!", "!!")
+                    .Replace("%", "!%")
+                    .Replace("_", "!_");
+                where = $"g.gamename LIKE '%' || {BuildSqlJapaneseLiteral(escapedKeyword)} || '%' ESCAPE '!'";
+            }
+
             var sql = $"SELECT g.id, g.gamename, g.furigana, g.sellday, g.median, g.count2, " +
                       $"b.brandname " +
                       $"FROM gamelist g LEFT JOIN brandlist b ON g.brandname = b.id " +
-                      $"WHERE g.gamename LIKE '%' || {keywordLiteral} || '%' ESCAPE '!' " +
+                      $"WHERE {where} " +
                       $"ORDER BY g.count2 DESC LIMIT 30";
 
             var rows = await ExecuteSqlAsync(sql, ct);
@@ -247,9 +272,15 @@ namespace ErogameScapeMetadata.Services
             try
             {
                 // Getchuでゲーム名を検索（キーワードはUTF-8だと0件になるためEUC-JPでエンコード）
+                // Getchuは記号の表記が批評空間と異なる（「-」→「－」「〜」等）ため、記号を含むタイトルを
+                // そのまま渡すと0件になる。記号を除いたトークンを空白区切り（AND検索）で渡す。
+                var searchTokens = TokenizeForSearch(game.GameName);
+                var searchKeyword = searchTokens.Count > 0
+                    ? string.Join(" ", searchTokens)
+                    : game.GameName;
                 var searchUrl = "https://www.getchu.com/php/nsearch.phtml"
                     + "?genre=pc_soft&search_type=match&search_keyword="
-                    + EscapeEucJp(game.GameName);
+                    + EscapeEucJp(searchKeyword);
 
                 _logger.Info($"Getchu検索: {game.GameName}");
 
@@ -295,26 +326,38 @@ namespace ErogameScapeMetadata.Services
             doc.LoadHtml(html);
 
             var normalized = NormalizeForComparison(gameName);
+            var loose = NormalizeTitleLoose(gameName);
 
             // <a href="soft.phtml?id=XXXXX" class="blueb">タイトル</a> を探す
             var links = doc.DocumentNode.SelectNodes("//a[contains(@href,'soft.phtml?id=') and @class='blueb']");
             if (links == null)
                 return ids;
 
-            foreach (var link in links)
+            // 優先度順に4巡する:
+            //   0: 完全一致（全角・半角のみ正規化） 1: 完全一致（記号・空白の表記揺れも無視）
+            //   2: ゲーム名で始まるタイトル＝エディション違い（全角・半角のみ正規化） 3: 同（記号・空白も無視）
+            // （Getchuは「-」を「−」「〜」で表記するなど記号の揺れが大きい）
+            for (int pass = 0; pass < 4; pass++)
             {
-                var title = HtmlEntity.DeEntitize(link.InnerText).Trim();
-                var normalizedTitle = NormalizeForComparison(title);
-                // 完全一致 or ゲーム名で始まるタイトル（エディション違い対応）
-                if (normalizedTitle == normalized
-                    || normalizedTitle.StartsWith(normalized + " "))
+                var useLoose = pass % 2 == 1;
+                var prefix = pass >= 2;
+                if (useLoose && loose.Length == 0)
+                    continue;
+
+                foreach (var link in links)
                 {
-                    var href = link.GetAttributeValue("href", "");
-                    var idMatch = Regex.Match(href, @"id=(\d+)");
-                    if (idMatch.Success && !ids.Contains(idMatch.Groups[1].Value))
+                    var title = HtmlEntity.DeEntitize(link.InnerText).Trim();
+                    var candidate = useLoose ? NormalizeTitleLoose(title) : NormalizeForComparison(title);
+                    var target = useLoose ? loose : normalized;
+                    if (prefix ? candidate.StartsWith(target + " ") : candidate == target)
                     {
-                        _logger.Info($"Getchuタイトル候補: {title} (ID:{idMatch.Groups[1].Value})");
-                        ids.Add(idMatch.Groups[1].Value);
+                        var href = link.GetAttributeValue("href", "");
+                        var idMatch = Regex.Match(href, @"id=(\d+)");
+                        if (idMatch.Success && !ids.Contains(idMatch.Groups[1].Value))
+                        {
+                            _logger.Info($"Getchuタイトル候補: {title} (ID:{idMatch.Groups[1].Value})");
+                            ids.Add(idMatch.Groups[1].Value);
+                        }
                     }
                 }
             }
@@ -325,7 +368,11 @@ namespace ErogameScapeMetadata.Services
         private async Task<string> FetchGetchuDescriptionAsync(
             string getchuId, CancellationToken ct)
         {
-            var url = $"https://www.getchu.com/soft.phtml?id={getchuId}";
+            // soft.phtml?id=X は /item/X/ へ301リダイレクトされるため、リダイレクト先を直接指定する。
+            // また .NET Framework の HttpClient は手動指定の Cookie ヘッダーを送信しない
+            // （HttpClientHandler.UseCookies=true が既定）ため、年齢確認は gc=gc パラメータで通過する。
+            // これがないと年齢認証ページ(attestation.html)に飛ばされ、あらすじが取得できない。
+            var url = $"https://www.getchu.com/item/{getchuId}/?gc=gc";
             _logger.Info($"Getchuあらすじ取得: {url}");
 
             using (var request = new HttpRequestMessage(HttpMethod.Get, url))
@@ -355,8 +402,10 @@ namespace ErogameScapeMetadata.Services
 
         private static string ExtractGetchuSection(HtmlDocument doc, string sectionTitle)
         {
-            // <h2 class="tabletitle ...">セクション名</h2> の次の <div class="tablebody"> 内テキスト
-            var headers = doc.DocumentNode.SelectNodes("//h2[contains(@class,'tabletitle')]");
+            // <h3 class="tabletitle ...">セクション名</h3> の次の <div class="tablebody"> 内テキスト
+            // （見出しは以前 h2 だったが 2026-12 時点で h3 に変わっているため両対応）
+            var headers = doc.DocumentNode.SelectNodes(
+                "//*[(self::h2 or self::h3) and contains(@class,'tabletitle')]");
             if (headers == null)
                 return null;
 
@@ -566,18 +615,30 @@ namespace ErogameScapeMetadata.Services
                 var count = Math.Min(idMatches.Count, titleMatches.Count);
                 var normalizedGameName = NormalizeForComparison(gameName);
 
-                // 完全一致を優先検索（全角・半角を正規化して比較）
-                for (int i = 0; i < count; i++)
+                // 1巡目: 全角・半角のみ正規化した一致、2巡目: 記号・空白の表記揺れも無視した一致
+                var looseGameName = NormalizeTitleLoose(gameName);
+                for (int pass = 0; pass < 2; pass++)
                 {
-                    var title = titleMatches[i].Groups[1].Value;
-                    var alttitle = i < alttitleMatches.Count ? alttitleMatches[i].Groups[1].Value : "";
+                    if (pass == 1 && looseGameName.Length == 0)
+                        break;
 
-                    if (NormalizeForComparison(title) == normalizedGameName
-                        || (!string.IsNullOrEmpty(alttitle) && NormalizeForComparison(alttitle) == normalizedGameName))
+                    for (int i = 0; i < count; i++)
                     {
-                        var matchedId = idMatches[i].Groups[1].Value;
-                        _logger.Info($"VNDBタイトル一致: {title} ({matchedId})");
-                        return matchedId;
+                        var title = titleMatches[i].Groups[1].Value;
+                        var alttitle = i < alttitleMatches.Count ? alttitleMatches[i].Groups[1].Value : "";
+
+                        var matched = pass == 0
+                            ? NormalizeForComparison(title) == normalizedGameName
+                                || (!string.IsNullOrEmpty(alttitle) && NormalizeForComparison(alttitle) == normalizedGameName)
+                            : NormalizeTitleLoose(title) == looseGameName
+                                || (!string.IsNullOrEmpty(alttitle) && NormalizeTitleLoose(alttitle) == looseGameName);
+
+                        if (matched)
+                        {
+                            var matchedId = idMatches[i].Groups[1].Value;
+                            _logger.Info($"VNDBタイトル一致: {title} ({matchedId})");
+                            return matchedId;
+                        }
                     }
                 }
 
@@ -616,6 +677,53 @@ namespace ErogameScapeMetadata.Services
             return $"convert_from(decode('{hex}','hex'),'UTF8')";
         }
 
+        private const string HalfWidthAlnum =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+        private static readonly string FullWidthAlnum =
+            new string(HalfWidthAlnum.Select(c => (char)(c + 0xFEE0)).ToArray());
+
+        /// <summary>
+        /// 検索キーワードを英数字・かな漢字のトークンに分割する（記号・空白は区切り扱い）。
+        /// 全角英数字は半角に揃える。
+        /// </summary>
+        private static List<string> TokenizeForSearch(string keyword)
+        {
+            var tokens = new List<string>();
+            var sb = new System.Text.StringBuilder();
+            foreach (var raw in keyword ?? string.Empty)
+            {
+                var c = raw;
+                var idx = FullWidthAlnum.IndexOf(c);
+                if (idx >= 0)
+                    c = HalfWidthAlnum[idx];
+
+                if (char.IsLetterOrDigit(c) || char.IsSurrogate(c))
+                {
+                    sb.Append(c);
+                }
+                else if (sb.Length > 0)
+                {
+                    tokens.Add(sb.ToString());
+                    sb.Clear();
+                }
+            }
+            if (sb.Length > 0)
+                tokens.Add(sb.ToString());
+            return tokens;
+        }
+
+        /// <summary>
+        /// 記号・空白の表記揺れを無視したタイトル比較用の正規化。
+        /// 全角/半角・大文字/小文字を揃え、記号や空白の連続を1個の半角スペースに畳む。
+        /// 「サクラノ詩 -櫻の森の上を舞う-」と「サクラノ詩－櫻の森の上を舞う－」、
+        /// 「つよきす!」と「つよきす！」のような差異を吸収する。
+        /// </summary>
+        public static string NormalizeTitleLoose(string value)
+        {
+            return string.Join(" ", TokenizeForSearch(value)).ToLowerInvariant();
+        }
+
         /// <summary>
         /// タイトル比較用に全角英数字・記号を半角に正規化し、小文字化する。
         /// 批評空間「アマカノ2」とVNDB「アマカノ２」のような差異を吸収する。
@@ -648,8 +756,13 @@ namespace ErogameScapeMetadata.Services
             {
                 new KeyValuePair<string, string>("sql", sql)
             }))
-            using (var response = await HttpClient.PostAsync(SqlEndpoint, content, ct))
+            using (var response = await ErogameScapeHttpClient.PostAsync(SqlEndpoint, content, ct))
             {
+                if (response.Headers.Contains("cf-mitigated"))
+                {
+                    throw new HttpRequestException(
+                        $"ErogameScapeへのアクセスがCloudflareにブロックされました (HTTP {(int)response.StatusCode})");
+                }
                 response.EnsureSuccessStatusCode();
 
                 var html = await response.Content.ReadAsStringAsync();
